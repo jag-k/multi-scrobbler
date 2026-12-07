@@ -2,11 +2,13 @@ import dayjs, { type Dayjs } from "dayjs";
 import type EventEmitter from "events";
 import pMap from 'p-map';
 import { MusicKit, type MeHistoryRecentlyPlayedTracksProps, type Song } from "node-musickit-api";
-import { COMPONENT_AUTH_TYPE, type ComponentAuthType } from "../../core/Atomic.ts";
+import { COMPONENT_AUTH_TYPE, type ComponentAuthType, SOURCE_SOT } from "../../core/Atomic.ts";
 import type { PlayObject, PlayObjectMinimal } from "../../core/PlaySchema.ts";
 import type { InternalConfig } from "../common/infrastructure/Atomic.ts";
 import type { AppleMusicSourceConfig } from "../common/infrastructure/config/source/applemusic.ts";
-import AbstractSource, { type RecentlyPlayedOptions } from "./AbstractSource.ts";
+import type { RecentlyPlayedOptions } from "./AbstractSource.ts";
+import MemorySource from "./MemorySource.ts";
+import { DEFAULT_INFERRED_DURATION } from "./PlayerTracker/profiles.ts";
 import { creditIsrc, isrcMeta, nameToCredit, withMetadata } from "../../core/MusicMetadata.ts";
 import { namesToCredits } from "../../core/MusicMetadata.ts";
 import { baseFormatPlayObj } from "../utils/PlayTransformUtils.ts";
@@ -31,7 +33,7 @@ export interface HistoryConsistencyResult {
     reason?: string;
 }
 
-export default class AppleMusicSource extends AbstractSource {
+export default class AppleMusicSource extends MemorySource {
 
     private readonly MAX_HISTORY_KEPT = 3;
     private readonly POLL_TRACK_LIMIT = 20;
@@ -54,6 +56,16 @@ export default class AppleMusicSource extends AbstractSource {
         this.canPoll = true;
         this.canBacklog = false;
         this.supportsUpstreamRecentlyPlayed = true;
+        this.playerSourceOfTruth = this.isPlayerMode() ? SOURCE_SOT.PLAYER : SOURCE_SOT.HISTORY;
+        if(this.isPlayerMode()) {
+            // a track is added to history when it starts playing and nothing else is reported about its playback:
+            // each new top track is a "now playing" event and the tracker infers progress from it
+            this.playerProfile = {position: 'inferred', scrobbles: true, inference: {scrobbleOffset: 0, defaultDuration: DEFAULT_INFERRED_DURATION}};
+        }
+    }
+
+    protected isPlayerMode(): boolean {
+        return this.config.options?.playerMode === true;
     }
 
     protected async doBuildInitData(): Promise<true | string | undefined> {
@@ -159,7 +171,44 @@ export default class AppleMusicSource extends AbstractSource {
 
     getRecentlyPlayed = async (options: RecentlyPlayedOptions = {}) => {
         const plays = await this.getTracks(this.POLL_TRACK_LIMIT);
+        if(this.isPlayerMode() && this.polling) {
+            return this.parseRecentAsPlayer(plays);
+        }
         return this.parseRecentAgainstResponse(plays).plays;
+    }
+
+    /**
+     * Player mode: the track at the top of history is the one playing now.
+     *
+     * Apple Music adds a track to history as soon as it starts, however briefly it plays. A new top track is reported to the Player
+     * as a "now playing" event and the Player infers its progress, so a skipped track does not pass the scrobble thresholds,
+     * the play is timestamped when MS first saw it, and the track can be reported as Now Playing.
+     *
+     * The top track is only reported when it changes: the Player ends the listen itself at the end of the track,
+     * and a report after that would be a new playthrough of the same track.
+     * History has no playback state, so a pause is not visible and a track played on repeat with nothing in between is seen once.
+     * */
+    parseRecentAsPlayer = async (responsePlays: PlayObject[], now: Dayjs = dayjs()): Promise<PlayObject[]> => {
+        const plays = responsePlays.slice(0, this.POLL_TRACK_LIMIT);
+        const top = plays[0];
+        const prevTop = this.recentlyPlayed[0];
+
+        const started: PlayObject[] = [];
+        if(top !== undefined && (prevTop === undefined || !playsAreSortConsistent([prevTop], [top]))) {
+            const revertedToRecent = this.recentChangedHistoryResponses.findIndex(x => playsAreSortConsistent(x.plays, plays));
+            if(revertedToRecent !== -1) {
+                // same as history mode: the previous response was probably out of date, keep the track the Player follows
+                this.logger.verbose(`Apple Music History has exact order as another recent response (${revertedToRecent + 1} ago), keeping the current Player track.`);
+            } else {
+                started.push(top);
+                this.recentChangedHistoryResponses = [{plays, ts: now}, ...this.recentChangedHistoryResponses.slice(0, this.MAX_HISTORY_KEPT)];
+            }
+        }
+        this.recentlyPlayed = plays;
+
+        // with nothing new the Player is still ticked, which ends the listen at the end of the track
+        const discovered = await this.processRecentPlays(started, now);
+        return discovered.map(x => ({...x, meta: {...x.meta, newFromSource: true}}));
     }
 
     private getTracks = async (limit: number): Promise<PlayObject[]> => {
